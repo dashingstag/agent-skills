@@ -1,6 +1,6 @@
 ---
 name: hapiv
-description: Implement a change while verification runs as parallel asynchronous jobs on whatever execution harness is available, then repair failures and aggregate one evidence-backed verdict (Harness-Agnostic Parallel Implementation and Verification).
+description: Implement a change while verification and fresh-context (Goldfish) reviews run as parallel asynchronous jobs on whatever execution harness is available, then repair failures and aggregate one evidence-backed verdict (Harness-Agnostic Parallel Implementation and Verification).
 ---
 
 # HAPIV: implement while verifying in parallel
@@ -15,6 +15,13 @@ Reason in capabilities: Implement, Verify, Analyse, Review, Repair.
 Concrete commands appear only in the **binding** (step 1), and you get them from
 the project itself, never from this skill.
 
+Reviews follow Google's
+[Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model):
+you are the **Elephant** (you hold the context, triage and repair);
+**Goldfish** are fresh-context reviewers run as jobs, seeing only a review
+packet, never your conversation; the **user** owns trade-offs. When the plan
+has review scopes, read [Goldfish review jobs](references/goldfish.md).
+
 ## 0. Vocabulary
 - **Harness**: anything that can run submitted work. Examples: a shell that can
   background processes, a job queue, a CI service, a remote runner, a
@@ -25,6 +32,8 @@ the project itself, never from this skill.
   non-terminal states are `Queued` and `Running`.
 - **Revision**: an identifier for the exact code state a job verified, such as
   a commit id or a content hash of the tracked files.
+- **Review job**: a job whose payload is a Goldfish. It returns findings
+  (`Blocker`, `Major`, `Nit`) or `LGTM`, never both.
 
 ## 1. Bind the harness (once per session)
 Find how this environment provides each operation and write the mapping into
@@ -40,6 +49,7 @@ guide, and at the tools you have.
 | Artifact | logs/reports of an id | the output file |
 | **Notify** | a *blocking wait with a timeout* on one or many ids, or a completion event | a wait primitive with a timeout; if only per-id waits exist, wait on the id nearest its stall point; otherwise backoff on Status (step 5) |
 | **Amend** *(optional)* | update a `Queued` job's revision/spec in place while keeping its queue position | `Cancel` the queued job and `Submit` a replacement (loses queue position; note this in the ledger) |
+| **Spawn fresh** *(for review jobs)* | starts an agent with **no conversation history**, read-only if possible, that returns a report; probe it as in [Goldfish review jobs](references/goldfish.md#binding-spawn-fresh) | none. Record review scopes as `not run`; never substitute a review in your own context |
 
 Never amend a `Running` job. If `Amend` fails because the job already started, treat it as a running job.
 
@@ -69,12 +79,19 @@ in it and one row per job:
 
 `id | scope | revision | required | submitted | state | outcome | failure_class | action`
 
+Review jobs also keep a findings table in the same file (see
+[Goldfish review jobs](references/goldfish.md#findings-ledger)).
+
 Use the times the harness reports (or the clock), not estimates. Update the
 ledger on every state change. Read it first after any interruption.
 
 ## 3. Plan
 1. Split the objective into workstreams: **implementation**, **verification**
    and **review**.
+   Write the plan to a file next to the ledger: the intent, the files you
+   will touch (the **file boundary**), interfaces and data shapes that
+   change, and the tests that will prove it. It is the Goldfish's only
+   source for what you meant.
 2. Enumerate the checks the project already defines. Split them into jobs that
    are independent and as small as the harness allows. Prefer many small jobs
    to one monolith, because they give partial results and finer reruns.
@@ -90,6 +107,9 @@ ledger on every state change. Read it first after any interruption.
 6. Order the submissions by value ÷ cost. Fast, high-signal checks and the
    checks nearest the change go first. The slowest required checks start as
    early as their inputs exist.
+7. Choose the review depth — **lite** (diff review, advisory) or **full**
+   (plan gate plus diff review, required) — as in
+   [Goldfish review jobs](references/goldfish.md#depth-and-required).
 
 ## 4. Delegate
 - If the implementation will take a while, submit the slow existing checks
@@ -114,6 +134,13 @@ ledger on every state change. Read it first after any interruption.
   file" drifts as soon as you touch a second file.
 - Respect the concurrency limit. Jobs beyond it wait in the ledger as
   `planned`; they are not lost.
+
+### Goldfish review jobs
+A review is a job like any other: a scope, a revision, a budget, a
+`required` flag, run in the background and counted only for the revision it
+read. Submit it as soon as that revision exists, in parallel with the
+tests. Packets, lenses and the reviewer contract are in
+[Goldfish review jobs](references/goldfish.md).
 
 ### Carrying results across revisions
 A pass on revision A counts for revision B only if the diff A→B touches
@@ -175,6 +202,9 @@ Classify each one, record it, then act:
 | TimedOut | `timeout` | it is **not** a pass. Look at the partial artifacts. Resubmit once with 2× the budget, or split the job. If it times out again, report it as blocked |
 | Cancelled by you | `superseded` | expected; it needs a replacement on the new revision if it was required |
 | Cancelled by someone else | `infrastructure` | resubmit once |
+| Review job returned `LGTM`, or only `Nit` findings | — | a clean round for its scope; record the nits |
+| Review job returned `Blocker` or `Major` findings | `review` | triage each one (below) |
+| Review job failed, timed out, or returned no report or an empty one | `infrastructure` | resubmit once with a fresh reviewer; if it fails again, mark it `not run`. Never count it as a review with zero findings |
 
 Before you call a failure `verification`, look at the artifact. If the
 failure is timing- or resource-sensitive (a timed threshold, a deadline, a
@@ -187,6 +217,10 @@ on the current revision exists.
 
 A Cancel can race with completion. Record the terminal state the harness
 reports, not the one you asked for.
+
+Triage `review` findings (fix, contest with code evidence, or escalate to
+the user) and decide convergence as in
+[Goldfish review jobs](references/goldfish.md#triage).
 
 Repair loop:
 1. Fix the cause, not the check. Follow the evidence to the root cause
@@ -206,10 +240,16 @@ Repair loop:
 ## 7. Aggregate
 `overall_state` is computed only from the ledger:
 - `pass`: every required job is Completed and passed **on the final
-  revision**, or satisfied by a carried result under the rule in step 4.
-- `fail`: any required job has a verification failure on the final revision.
+  revision**, or satisfied by a carried result under the rule in step 4,
+  and every required review scope has converged.
+- `fail`: any required job has a verification failure on the final revision,
+  or a required review scope still has an open `Blocker`.
 - `incomplete`: anything else. That covers a timeout, a blocked infrastructure
-  failure, an untested required scope, or results only from older revisions.
+  failure, an untested required scope, a review `not run` or not converged,
+  or results only from older revisions.
+
+A clean review is not evidence that tests pass, and passing tests are not
+evidence that a review is clean. Each scope needs its own job.
 
 Report it like this:
 ```
@@ -217,13 +257,15 @@ overall_state: pass|fail|incomplete   revision: <id>
 | scope | required | state | outcome | attempts | notes |
 blocked / flaky / unverified items, each with its reason
 every non-pass attempt: failure_class, the evidence line, the action taken
+review scopes: rounds, converged|cap|churn, contested and accepted-risk findings with their evidence
 ```
 Never report `pass` with required jobs still open, and never report it from
 memory. Recompute it from the ledger.
 
 ## 8. Before you finish
 - Have no orphaned jobs: every job is terminal or cancelled on purpose.
-- Make sure the ledger and the report agree.
+- Make sure the ledger and the report agree, including the findings table:
+  no finding is still `open` unless the report lists it.
 - Clean up the wrappers and temporary copies you created. Keep the artifacts
   referenced in the report.
 
@@ -244,3 +286,8 @@ memory. Recompute it from the ledger.
 - Timing a stall check from submission instead of from when the job started
   running.
 - Carrying a pass across a diff when you can't name the files the job reads.
+- Reviewing your own diff in your own context, or with a persistent agent,
+  and calling it independent.
+- Putting your conversation, rationale or rebuttals into a review packet.
+- Counting a reviewer that crashed or returned nothing as zero findings.
+- Waiting for reviews to finish before starting tests, or the reverse.
