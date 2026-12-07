@@ -15,16 +15,12 @@ Reason in capabilities: Implement, Verify, Analyse, Review, Repair.
 Concrete commands appear only in the **binding** (step 1), and you get them from
 the project itself, never from this skill.
 
-Split the work between two memory models, after Google's
+Reviews follow Google's
 [Elephant-Goldfish Model](https://github.com/google/elephant-goldfish-model):
-- **Elephant** — you. You hold the context: the plan, the ledger, the
-  decisions. You implement, triage findings and repair.
-- **Goldfish** — fresh-context reviewers submitted as jobs. They see only a
-  review packet (the plan, the diff, named files), never your conversation or
-  reasoning, so they don't share your blind spots. A review run in your own
-  context is not a Goldfish review.
-- **The user** owns trade-offs. A finding that needs a design decision goes
-  to them, not into your repair loop.
+you are the **Elephant** (you hold the context, triage and repair);
+**Goldfish** are fresh-context reviewers run as jobs, seeing only a review
+packet, never your conversation; the **user** owns trade-offs. When the plan
+has review scopes, read [Goldfish review jobs](references/goldfish.md).
 
 ## 0. Vocabulary
 - **Harness**: anything that can run submitted work. Examples: a shell that can
@@ -36,10 +32,8 @@ Split the work between two memory models, after Google's
   non-terminal states are `Queued` and `Running`.
 - **Revision**: an identifier for the exact code state a job verified, such as
   a commit id or a content hash of the tracked files.
-- **Review job**: a job whose payload is a Goldfish. Its result is a list of
-  findings, each with a severity (`Blocker`, `Major`, `Nit`), a scope
-  (`file:line` or plan section), evidence and a recommendation — or `LGTM`
-  when there are none. Never both.
+- **Review job**: a job whose payload is a Goldfish. It returns findings
+  (`Blocker`, `Major`, `Nit`) or `LGTM`, never both.
 
 ## 1. Bind the harness (once per session)
 Find how this environment provides each operation and write the mapping into
@@ -55,8 +49,7 @@ guide, and at the tools you have.
 | Artifact | logs/reports of an id | the output file |
 | **Notify** | a *blocking wait with a timeout* on one or many ids, or a completion event | a wait primitive with a timeout; if only per-id waits exist, wait on the id nearest its stall point; otherwise backoff on Status (step 5) |
 | **Amend** *(optional)* | update a `Queued` job's revision/spec in place while keeping its queue position | `Cancel` the queued job and `Submit` a replacement (loses queue position; note this in the ledger) |
-
-| **Spawn fresh** *(for review jobs)* | starts an agent with **no conversation history**, read-only if the harness allows, that returns a report | none. Record review scopes as `not run`; never substitute a review in your own context |
+| **Spawn fresh** *(for review jobs)* | starts an agent with **no conversation history**, read-only if possible, that returns a report; probe it as in [Goldfish review jobs](references/goldfish.md#binding-spawn-fresh) | none. Record review scopes as `not run`; never substitute a review in your own context |
 
 Never amend a `Running` job. If `Amend` fails because the job already started, treat it as a running job.
 
@@ -68,12 +61,6 @@ its exit status to the marker file.
 Probe a binding you built or haven't used before. Submit one trivial job
 that must pass and one that must fail, each taking seconds. Confirm that Status, Result and
 Notify report both correctly before you trust them with real checks.
-Probe **Spawn fresh** for isolation: put a made-up canary word in your own
-conversation (not in any file), then ask a trivial Goldfish to list
-everything it knows about the task beyond its packet. If the canary comes
-back, the spawn is not fresh; treat it as absent. Host instruction files
-(`AGENTS.md` and similar) may still load into a fresh agent — that is
-allowed, but note it in the ledger.
 
 Record the harness limits: the maximum concurrent jobs, the default timeout
 and where artifacts live. Also record **what submitted jobs share**: a build
@@ -92,14 +79,8 @@ in it and one row per job:
 
 `id | scope | revision | required | submitted | state | outcome | failure_class | action`
 
-For review jobs, `outcome` is `LGTM` or the finding counts by severity.
-Keep the findings in a second table in the same file, one row per finding:
-
-`finding_id | job | severity | scope | status | evidence`
-
-`finding_id` is `<scope>-<round>-<n>`. `status` is `open`, `fixed`,
-`contested` (you rebutted it with code evidence) or `accepted-risk`
-(recorded, deliberately not fixed).
+Review jobs also keep a findings table in the same file (see
+[Goldfish review jobs](references/goldfish.md#findings-ledger)).
 
 Use the times the harness reports (or the clock), not estimates. Update the
 ledger on every state change. Read it first after any interruption.
@@ -126,13 +107,9 @@ ledger on every state change. Read it first after any interruption.
 6. Order the submissions by value ÷ cost. Fast, high-signal checks and the
    checks nearest the change go first. The slowest required checks start as
    early as their inputs exist.
-7. Choose the review depth. **Lite** — a bug fix, small refactor or a
-   change inside one component: skip the plan gate and run the diff review
-   lenses only. **Full** — several components, a new interface or data
-   format, a migration: run the plan gate first. For full depth, submit the
-   plan-gate review jobs as soon as the plan file exists; they run alongside
-   the baseline jobs (step 4). If a plan-gate job returns a `Blocker`, fix
-   the plan before you submit the slowest jobs of the first revision.
+7. Choose the review depth — **lite** (diff review, advisory) or **full**
+   (plan gate plus diff review, required) — as in
+   [Goldfish review jobs](references/goldfish.md#depth-and-required).
 
 ## 4. Delegate
 - If the implementation will take a while, submit the slow existing checks
@@ -159,39 +136,11 @@ ledger on every state change. Read it first after any interruption.
   `planned`; they are not lost.
 
 ### Goldfish review jobs
-Treat each review like any other job: it has a scope, a revision, a budget
-and a `required` flag, it runs in the background, and it counts only for the
-revision it read. Submit it as soon as that revision exists, in parallel with
-the tests.
-
-**The packet.** Write it to a file next to the ledger and pass absolute
-paths. It holds the plan file, the diff from the base to the job's revision,
-the files the diff touches and any context files you name, the lens rubric
-below, and the `contested` and `accepted-risk` findings so they are not
-raised again. Pin the revision: give the reviewer a commit id and a
-worktree or `git show <rev>:<path>` access, not a live tree you are still
-editing. Leave out your conversation, your rationale, a summary of what you
-"meant", and the reasons behind open findings: they are exactly the bias a
-Goldfish exists to avoid. If the reviewer can't read something in the
-packet, its review is incomplete — treat it as `infrastructure`.
-
-**The contract.** The reviewer is read-only and adversarial. It reports
-only material findings, each anchored to a `file:line` or plan section. It
-answers either with findings or with `LGTM` — never both. A fresh reviewer
-per job and per round: a Goldfish that has seen an earlier round has become
-an Elephant.
-
-**Lenses.** Submit one small job per lens rather than one big reviewer.
-
-| Lens | Gate | Reads | Looks for |
-|---|---|---|---|
-| Comprehension | plan | plan + context files | Paraphrase the intent and design in its own words. A part it cannot paraphrase is a `Blocker`: the plan is ambiguous. Compare the paraphrase with what you meant; a mismatch is a finding even if the reviewer missed it. |
-| Readiness | plan | plan + context files | Go/no-go. Are files, signatures, data shapes and tests named precisely enough to code without making a design choice? |
-| Adversarial diff | revision | packet | Race conditions and shared state, boundary and null cases, unhandled error paths, new logic without tests, code deletable without losing the requirement (YAGNI). |
-| Plan conformance | revision | packet | Edits outside the file boundary, plan items not implemented, behaviour the plan didn't ask for. |
-
-For a documentation-only diff, swap the adversarial lens for factual
-consistency with the plan, clarity and link hygiene.
+A review is a job like any other: a scope, a revision, a budget, a
+`required` flag, run in the background and counted only for the revision it
+read. Submit it as soon as that revision exists, in parallel with the
+tests. Packets, lenses and the reviewer contract are in
+[Goldfish review jobs](references/goldfish.md).
 
 ### Carrying results across revisions
 A pass on revision A counts for revision B only if the diff A→B touches
@@ -269,28 +218,9 @@ on the current revision exists.
 A Cancel can race with completion. Record the terminal state the harness
 reports, not the one you asked for.
 
-Triage each `Blocker` or `Major` finding as the Elephant:
-- **Fix** — it is real. Open a repair task, as for a `verification`
-  failure, and set the finding to `fixed` once the repair lands.
-- **Contest** — it is wrong. Rebut it with code evidence (a `file:line`, a
-  test, a command output), never with "I intended…". Set it to `contested`.
-- **Escalate** — it needs a trade-off decision (scope, design, cost). Ask
-  the user; record their answer as `fixed` or `accepted-risk`.
-
-Review convergence, per review scope:
-- `contested` and `accepted-risk` findings are **settled**. A later
-  reviewer that raises the same issue at the same scope does not reopen it.
-- A `fixed` finding is not settled. If a later reviewer raises it again at
-  the same scope, the fix failed — reopen it.
-- A round is **clean** when no reviewer raised an unsettled `Blocker` or
-  `Major` and no reviewer was `not run`. Decide this before you apply that
-  round's fixes.
-- The scope **converges** after two consecutive clean rounds, the last on
-  the final revision (or carried under step 4). One clean round is not
-  enough: the next fresh reviewer may find a different gap.
-- Stop at 5 rounds, or at **churn** — a new finding sits on an applied fix
-  and reverting the fix would resolve it. List the open findings by
-  severity and ask the user whether to accept, continue or rethink the plan.
+Triage `review` findings (fix, contest with code evidence, or escalate to
+the user) and decide convergence as in
+[Goldfish review jobs](references/goldfish.md#triage).
 
 Repair loop:
 1. Fix the cause, not the check. Follow the evidence to the root cause
@@ -356,13 +286,8 @@ memory. Recompute it from the ledger.
 - Timing a stall check from submission instead of from when the job started
   running.
 - Carrying a pass across a diff when you can't name the files the job reads.
-- Reviewing your own diff in your own context and calling it independent.
-- Putting your conversation, rationale or "what I meant" into a review
-  packet.
-- Reusing a reviewer across rounds, or letting it read a live tree you are
-  still editing.
+- Reviewing your own diff in your own context, or with a persistent agent,
+  and calling it independent.
+- Putting your conversation, rationale or rebuttals into a review packet.
 - Counting a reviewer that crashed or returned nothing as zero findings.
-- Contesting a finding with intent instead of code evidence.
-- Declaring a review converged after one clean round, or reopening a
-  settled finding because a new reviewer phrased it differently.
 - Waiting for reviews to finish before starting tests, or the reverse.
